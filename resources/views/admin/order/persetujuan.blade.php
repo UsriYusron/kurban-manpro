@@ -82,6 +82,12 @@
                                         </div>
                                         <div class="mobile-row">
                                             <div>
+                                                <div class="mobile-label">Tipe Pendaftaran</div>
+                                                <div class="mobile-value donor-name">{{ $item->tipe_pendaftaran }}</div>
+                                            </div>
+                                        </div>
+                                        <div class="mobile-row">
+                                            <div>
                                                 <div class="mobile-label">Jenis Hewan</div>
                                                 <div class="mobile-value">
                                                     <span

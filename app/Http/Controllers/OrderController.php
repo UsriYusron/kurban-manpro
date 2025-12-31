@@ -40,96 +40,139 @@ class OrderController extends Controller
     // Di Controller store() method
     public function store(Request $request)
     {
-        $validated = $request->validate([
+        \Log::info('Store Order - Request Data:', $request->all());
+
+        // Validasi dasar
+        $rules = [
             'tipe_pendaftaran' => 'required|in:transfer,kirim langsung',
-            'ketersediaan_hewan_id' => 'required_if:tipe_pendaftaran,transfer|exists:ketersediaan_hewan,id',
-            'bank_id' => 'required_if:tipe_pendaftaran,transfer|exists:bank_penerima,id',
-            'jenis_hewan' => 'required_if:tipe_pendaftaran,kirim langsung|string|max:100',
-            'berat_kirim' => 'required_if:tipe_pendaftaran,kirim langsung|numeric|min:1',
-            'total_hewan' => 'required|integer|min:1|max:1',
-            'bukti_pembayaran' => 'required_if:tipe_pendaftaran,transfer|file|mimes:jpg,jpeg,png,pdf|max:2048',
+            'total_hewan' => 'required|integer|min:1',
+            'berat_hewan' => 'required|numeric|min:1',
+            'perkiraan_daging' => 'required|numeric|min:0',
+            'total_harga' => 'required|numeric|min:0',
+            'jenis_hewan' => 'required|string|max:100',
+        ];
+
+        // Aturan khusus transfer
+        if ($request->tipe_pendaftaran === 'transfer') {
+            $rules['ketersediaan_hewan_id'] = 'required|exists:ketersediaan_hewan,id';
+            $rules['bank_id'] = 'required|exists:bank_penerima,id';
+            $rules['bukti_pembayaran'] = 'required|file|mimes:jpg,jpeg,png,webp,pdf|max:2048';
+        }
+
+        $data = $request->validate($rules, [
+            'berat_hewan.required' => 'Berat hewan harus diisi',
+            'perkiraan_daging.required' => 'Perkiraan daging harus dihitung',
+            'total_harga.required' => 'Total harga harus dihitung',
+            'jenis_hewan.required' => 'Jenis hewan harus diisi',
         ]);
+
+        \Log::info('Store Order - Validated Data:', $data);
 
         DB::beginTransaction();
 
         try {
-            /** 1. Ambil pelaksanaan aktif */
             $pelaksanaanAktif = Pelaksanaan::where('status', 'Active')->first();
 
             if (!$pelaksanaanAktif) {
                 return back()->withInput()
                     ->with('error', 'Tidak ada pelaksanaan aktif.');
             }
+            
+            // Data wajib
+            $data['user_id'] = auth()->id();
+            $data['status'] = 'menunggu verifikasi';
+            $data['pelaksanaan_id'] = $pelaksanaanAktif->id;
 
-            /** 2. Siapkan data dasar */
-            $data = [
-                'user_id' => auth()->id(),
-                'tipe_pendaftaran' => $validated['tipe_pendaftaran'],
-                'total_hewan' => $validated['total_hewan'],
-                'pelaksanaan_id' => $pelaksanaanAktif->id,
-                'status' => $validated['tipe_pendaftaran'] === 'transfer'
-                    ? 'menunggu verifikasi'
-                    : 'disetujui',
-            ];
+            if ($data['tipe_pendaftaran'] === 'transfer') {
+                $hewan = KetersediaanHewan::findOrFail($data['ketersediaan_hewan_id']);
 
-            /** 3. LOGIKA TRANSFER */
-            if ($validated['tipe_pendaftaran'] === 'transfer') {
-
-                $hewan = KetersediaanHewan::findOrFail($validated['ketersediaan_hewan_id']);
-
-                if ($hewan->jumlah < $validated['total_hewan']) {
+                // Validasi stok
+                if ($hewan->jumlah < $data['total_hewan']) {
                     return back()->withInput()
-                        ->with('error', 'Stok hewan tidak mencukupi.');
+                        ->with('error', 'Stok tidak cukup. Tersedia: ' . $hewan->jumlah . ' ekor');
                 }
 
-                $data += [
-                    'ketersediaan_hewan_id' => $hewan->id,
-                    'jenis_hewan' => $hewan->jenis_hewan,
-                    'berat_hewan' => $hewan->bobot,
-                    'perkiraan_daging' => $hewan->bobot * 0.4,
-                    'total_harga' => $hewan->harga,
-                    'bank_id' => $validated['bank_id'],
-                ];
+                // Override dengan data dari database (untuk snapshot konsisten)
+                $data['jenis_hewan'] = $hewan->jenis_hewan;
+                $data['berat_hewan'] = $hewan->bobot;
 
+                // Hitung ulang untuk memastikan konsistensi
+                $data['total_harga'] = $hewan->harga * $data['total_hewan'];
+                $data['perkiraan_daging'] = $hewan->bobot * $data['total_hewan'] * 0.4;
+
+                // Upload bukti pembayaran
                 if ($request->hasFile('bukti_pembayaran')) {
-                    $data['bukti_pembayaran'] = $request
-                        ->file('bukti_pembayaran')
-                        ->store('bukti_pembayaran', 'public');
+                    $file = $request->file('bukti_pembayaran');
+                    $filename = 'bukti_' . time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
+
+                    // Gunakan path yang benar-benar baru
+                    $customPath = storage_path('app/public/bukti_pembayaran_v2');
+
+                    if (!file_exists($customPath)) {
+                        mkdir($customPath, 0755, true);
+                    }
+
+                    // Simpan dengan nama yang unik
+                    $fullPath = $customPath . '/' . $filename;
+                    $file->move($customPath, $filename);
+
+                    \Log::info('Custom Path Debug:', [
+                        'custom_path' => $customPath,
+                        'full_path' => $fullPath,
+                        'file_exists' => file_exists($fullPath) ? 'YES' : 'NO',
+                        'files_in_dir' => scandir($customPath)
+                    ]);
+
+                    // Simpan path relatif
+                    $data['bukti_pembayaran'] = 'bukti_pembayaran_v2/' . $filename;
                 }
+                // Kurangi stok
+                $hewan->decrement('jumlah', $data['total_hewan']);
 
-                $hewan->decrement('jumlah');
+                // Update status jika habis
+                if ($hewan->jumlah <= 0) {
+                    $hewan->update(['status' => 'habis']);
+                }
+            } else {
+                // Kirim langsung
+                $data['ketersediaan_hewan_id'] = null;
+                $data['bank_id'] = null;
+                $data['bukti_pembayaran'] = null;
+
+                // Untuk kirim langsung, total_harga = 0
+                $data['total_harga'] = 0;
+
+                // Pastikan perkiraan daging sudah benar
+                if (!isset($data['perkiraan_daging']) || $data['perkiraan_daging'] <= 0) {
+                    $data['perkiraan_daging'] = $data['berat_hewan'] * $data['total_hewan'] * 0.4;
+                }
             }
 
-            /** 4. LOGIKA KIRIM LANGSUNG */
-            else {
-                $data += [
-                    'ketersediaan_hewan_id' => null,
-                    'bank_id' => null,
-                    'bukti_pembayaran' => null,
-                    'jenis_hewan' => $validated['jenis_hewan'],
-                    'berat_hewan' => $validated['berat_kirim'],
-                    'perkiraan_daging' => $validated['berat_kirim'] * 0.4,
-                    'total_harga' => 0,
-                ];
-            }
+            \Log::info('Store Order - Final Data untuk Database:', $data);
 
-            /** 5. SIMPAN ORDER */
+            // Create order
             $order = Order::create($data);
 
             DB::commit();
 
-            return redirect()->route('peserta.dashboard')
-                ->with('success', 'Pendaftaran berhasil!');
+            \Log::info('Store Order - Success! Order ID: ' . $order->id);
+
+            return redirect()
+                ->back()
+                ->with('success', 'Pendaftaran berhasil! Order ID: ' . $order->id)
+                ->with('order_id', $order->id);
         } catch (\Throwable $e) {
             DB::rollBack();
 
-            \Log::error('Store Order Error', [
+            \Log::error('Store Order - Error:', [
                 'message' => $e->getMessage(),
-                'trace' => $e->getTraceAsString()
+                'trace' => $e->getTraceAsString(),
+                'data' => $data ?? []
             ]);
 
-            return back()->withInput()
-                ->with('error', 'Gagal menyimpan data.');
+            return back()
+                ->withInput()
+                ->with('error', 'Gagal menyimpan: ' . $e->getMessage());
         }
     }
 
